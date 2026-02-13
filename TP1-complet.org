@@ -1,0 +1,243 @@
+#+TITLE: Procédure SAÉ B - Semaine 1 : Mise en place
+#+AUTHOR: Axel DRELON, Lubin DEMORY, Sebastian NOVAK
+#+DATE: 2026
+#+OPTIONS: toc:t num:t
+   
+
+
+* Rapport et Procédure SAE 3.03 - Semaine 1
+
+** Objectifs de la semaine
+
+- *Mise en place de l'environnement de virtualisation*
+- *Génération et gestion des clés SSH*
+- *Configuration réseau d'une Machine Virtuelle (VM)*
+- *Simplification de la connexion (ProxyJump)*
+
+** Tableau des notions importantes à retenir
+
+| *Notion*          | *Définition*                                                                                             |
+|-------------------|----------------------------------------------------------------------------------------------------------|
+| *SSH*             | /Secure Shell/. Protocole de communication sécurisé permettant de se connecter à distance sur une machine. |
+| *Clé asymétrique* | Système d'authentification par paire de clés (publique/privée) plus sécurisé que le mot de passe.          |
+| *ProxyJump*       | Méthode SSH permettant de "bondir" d'une machine à l'autre automatiquement (Physique → Virtu → VM).        |
+| *X11 Forwarding*  | Redirection de l'affichage graphique d'une machine distante vers la machine locale (option =-X=).          |
+
+-----
+
+** 1. Première connexion et sécurisation
+
+*** Connexion au serveur de virtualisation
+
+La machine de virtualisation commune à tous est =dattier.iutinfo.fr=.
+Pour la première connexion, utilisez la commande suivante depuis votre machine physique :
+
+#+begin_src bash
+ssh dattier.iutinfo.fr
+#+end_src
+
+#+begin_quote
+*Attention :* Lors de la première connexion, vous devez vérifier l'empreinte (fingerprint) du serveur pour éviter une attaque /Man-in-the-middle/. L'empreinte ED25519 doit correspondre à : =SHA256:QynRpdPucTVcwhMrD3824pqUviVFCgPwxwhkDyGyVSg=.
+#+end_quote
+
+*** Mise en place de l'authentification par clé
+
+Pour éviter de saisir le mot de passe à chaque action (ce qui devient vite fastidieux), nous allons utiliser une paire de clés SSH.
+
+1. *Générer la paire de clés* (sur la machine physique) :
+
+   #+begin_src bash
+   ssh-keygen
+   #+end_src
+
+   La commande va générer une paire de clés (publique et privée).
+   - Appuyez sur *ENTRÉE* pour accepter l'emplacement par défaut (=/home/infoetu/login/.ssh/id_rsa=).
+   - Il est fortement recommandé de définir une *passphrase* (mot de passe) pour sécuriser la clé privée.
+
+2. *Transmettre la clé publique au serveur* :
+
+   Maintenant que la clé est créée, il faut l'associer à =dattier=. La commande =ssh-copy-id= prend la dernière clé publique générée et l'ajoute à la liste des clés autorisées sur le serveur distant.
+
+   #+begin_src bash
+   ssh-copy-id dattier.iutinfo.fr
+   #+end_src
+
+   Désormais, la connexion à =dattier= se fera sans demander le mot de passe de votre compte (seule la passphrase de la clé pourra être demandée).
+
+-----
+
+** 2. Gestion des Machines Virtuelles (VM)
+
+Nous utilisons le script =vmiut= disponible sur le serveur de virtualisation pour gérer nos instances.
+
+*** Création et Démarrage
+
+Sur la machine de virtualisation (=dattier=), exécutez :
+
+#+begin_src bash
+# Création de la VM nommée 'matrix'
+vmiut creer matrix
+#+end_src
+
+Pour être sûr, confirmez l'existence de la VM :
+
+#+begin_src bash
+vmiut lister
+#+end_src
+
+#+begin_quote
+*Vérification :*
+- Succès : =matrix {903447fe-d6ca-4f2f-9272-3f465a026540}=
+- Erreur : ="<inaccessible>"{...}= (Si cela arrive, il faut refaire l'installation).
+#+end_quote
+
+Démarrez ensuite la machine :
+
+#+begin_src bash
+vmiut demarrer matrix
+#+end_src
+
+Pour l'arrêter (en fin de séance), la commande sera =vmiut arreter matrix=.
+
+*** Accès à la console virtuelle (Dépannage X11)
+
+On peut accéder au terminal de la VM avec =vmiut console matrix=. Cependant, si vous obtenez l'erreur :
+=ERROR: Failed to open display: ...=
+
+C'est parce que vous n'avez pas activé le *X11 Forwarding* lors de votre connexion à =dattier=. Les applications graphiques (comme la console VM) ne peuvent pas s'afficher.
+
+*Solution :*
+1. Déconnectez-vous de =dattier=.
+2. Reconnectez-vous avec l'option =-X= :
+   #+begin_src bash
+   ssh -X dattier.iutinfo.fr
+   #+end_src
+3. Relancez la console :
+   #+begin_src bash
+   vmiut console matrix
+   #+end_src
+
+-----
+
+** 3. Configuration Réseau de la VM
+
+La VM reçoit par défaut une IP dynamique (=10.42.0.0/16=). Pour un serveur, nous avons besoin d'une IP *statique*.
+Connectez-vous en =root= sur la VM (mot de passe par défaut : =root=) pour effectuer ces modifications.
+
+*** Désactiver l'interface le temps de la configuration
+
+#+begin_src bash
+ifdown enp0s3
+#+end_src
+
+*** Modification des interfaces
+
+Éditez le fichier =/etc/network/interfaces= :
+
+#+begin_src bash
+nano /etc/network/interfaces
+#+end_src
+
+Modifiez le contenu pour qu'il ressemble à ceci (en remplaçant le x par le numéro qui vous à été attribué) :
+
+#+begin_src bash
+source /etc/network/interfaces
+
+auto lo
+iface lo inet loopback
+
+# Configuration de l'interface réseau principale
+allow-hotplug enp0s3
+iface enp0s3 inet static
+    address 10.42.x.1/16
+    gateway 10.42.0.1
+    dns-nameservers 10.42.0.1
+    pre-up /usr/bin/sleep 5
+#+end_src
+
+*** Configuration du DNS
+
+Éditez le fichier =/etc/resolv.conf= pour indiquer le serveur DNS :
+
+#+begin_src bash
+nano /etc/resolv.conf
+#+end_src
+
+Ajoutez/Modifiez la ligne :
+#+begin_src conf
+nameserver 10.42.0.1
+#+end_src
+
+*** Application des changements
+
+Relancez l'interface réseau et vérifiez la connexion :
+
+#+begin_src bash
+ifup enp0s3
+#+end_src
+
+*Tests :*
+- =ip a= : Vérifier que l'adresse IP est bien prise en compte.
+- =ping 1.1.1.1= : Vérifier l'accès à internet.
+
+-----
+
+** 4. Configuration SSH avancée (ProxyJump)
+
+Pour simplifier la connexion future directement vers la VM depuis votre machine physique (sans passer manuellement par =dattier= à chaque fois), nous allons configurer le *ProxyJump*.
+
+Sur votre *machine physique*, éditez le fichier =~/.ssh/config= :
+
+#+begin_src bash
+nano ~/.ssh/config
+#+end_src
+
+Ajoutez les blocs suivants :
+
+#+begin_src ssh-config
+# Alias pour la machine de virtualisation
+Host virt
+    Hostname dattier.iutinfo.fr
+    User votre_login
+    ForwardAgent yes
+
+# Alias pour la VM (passe automatiquement par virt)
+Host vm
+    Hostname 10.42.203.1
+    User user
+    ProxyJump virt
+#+end_src
+
+#+begin_quote
+*Explication :* La commande =ssh vm= va d'abord se connecter à =virt= (dattier), puis rebondir automatiquement vers l'IP de votre VM. Plus besoin de taper deux commandes !
+#+end_quote
+
+-----
+
+** 5. Maintenance et Installation de logiciels
+
+Une fois connecté à votre VM et qu'elle a accès à internet, il est impératif de mettre à jour le système et d'installer les outils de base pour rendre l'environnement confortable.
+
+*Mise à jour du système :*
+
+#+begin_src bash
+apt update && apt full-upgrade
+reboot  # Redémarrage recommandé après une mise à jour importante
+#+end_src
+
+*Installation des outils :*
+Nous installons =vim= (éditeur), =less= (lecteur de fichiers), =tree= (arborescence) et =rsync= (transfert de fichiers).
+
+#+begin_src bash
+sudo apt install vim less tree rsync
+#+end_src
+
+-----
+
+** Note de fin
+
+N'oubliez pas d'éteindre proprement votre machine virtuelle avant de quitter pour économiser les ressources du serveur :
+
+#+begin_src bash
+vmiut arreter matrix
+#+end_src

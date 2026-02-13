@@ -1,0 +1,199 @@
+#+TITLE: Procédure SAÉ B - Semaine 2 : Configuration Système & BDD
+#+AUTHOR: Axel DRELON, Lubin DEMORY, Sebastian NOVAK
+#+DATE: 2026
+#+OPTIONS: toc:t num:t
+
+* Rapport et Procédure SAE 3.03 - Semaine 2
+
+** Objectifs de la semaine
+
+- *Finaliser la configuration de la VM* (Nom de machine, Sudo).
+- *Installer le SGBD PostgreSQL* pour la future installation de Synapse.
+- *Résoudre les problèmes d'authentification* (Peer vs MD5/TCP).
+- *Préparer la base de données* pour Synapse.
+
+** Tableau des notions importantes à retenir
+
+| *Notion*          | *Définition*                                                                                              |
+|-------------------|-----------------------------------------------------------------------------------------------------------|
+| *SUDO*            | /SuperUser DO/. Permet à un utilisateur autorisé d'exécuter des commandes en tant qu'administrateur (root). |
+| *PostgreSQL*      | Système de gestion de base de données relationnelle (SGBD) puissant et open source.                       |
+| *pg_hba.conf*     | Fichier de configuration gérant les méthodes d'authentification des clients PostgreSQL (Peer, MD5, Trust).|
+| *Peer Auth*       | Méthode d'auth où le nom de l'utilisateur système doit correspondre à l'utilisateur de la base.           |
+
+-----
+
+** 1. Configuration Système (Pré-requis)
+
+Avant d'attaquer la base de données, nous devons finaliser la configuration propre de la machine virtuelle.
+
+*** 1.1 Changement du nom de machine (Hostname)
+
+Par défaut, la machine se nomme =debian=. Le sujet demande de la renommer en =matrix= de façon persistante pour l'identifier facilement.
+
+1. Changer le nom système actuel :
+   #+begin_src bash
+   hostnamectl set-hostname matrix
+   #+end_src
+
+2. Mettre à jour la résolution locale (Important pour sudo !) en remplaçant "debian" par "matrix" sur la ligne =127.0.1.1= :
+   #+begin_src bash
+   nano /etc/hosts
+   #+end_src
+
+#+begin_quote
+*Validation :* Un redémarrage (=reboot=) est nécessaire pour que le changement soit visible dans l'invite de commande (=user@matrix=).
+#+end_quote
+
+*** 1.2 Installation et Configuration de SUDO
+
+Par défaut, l'utilisateur =user= ne peut pas exécuter de commandes administrateur, ce qui nous oblige à passer par =su -= constamment.
+
+1. Passer en root (administrateur) :
+   #+begin_src bash
+   su -
+   #+end_src
+
+2. Installer le paquet sudo :
+   #+begin_src bash
+   apt update && apt install sudo
+   #+end_src
+
+3. Ajouter l'utilisateur 'user' au groupe sudo à l'aide de l'option =-aG= (Append Group) :
+   #+begin_src bash
+   /sbin/usermod -aG sudo user
+   #+end_src
+
+4. Se déconnecter pour que le changement de groupe prenne effet :
+   #+begin_src bash
+   exit
+   #+end_src
+
+-----
+
+** 2. Installation et Configuration de PostgreSQL
+
+*** 2.1 Installation du service
+
+Nous installons le serveur de base de données PostgreSQL.
+
+1. Installation via apt :
+   #+begin_src bash
+   sudo apt install postgresql
+   #+end_src
+
+2. Vérification que le service est actif :
+   #+begin_src bash
+   systemctl status postgresql
+   #+end_src
+
+*** 2.2 Gestion de l'authentification (Le problème Peer vs MD5)
+
+Par défaut, PostgreSQL est configuré en mode =peer= pour les connexions locales : il tente de connecter l'utilisateur BDD correspondant à l'utilisateur système actuel.
+- *Problème :* Si on est logué en =user= système et qu'on veut se connecter en =postgres= ou créer un user =matrix=, cela échoue car les noms ne correspondent pas.
+- *Erreur typique :* =FATAL: Peer authentication failed for user "postgres"=
+
+Nous devons modifier le fichier de configuration des accès client (=pg_hba.conf=) pour autoriser l'authentification par mot de passe (=md5= ou =trust= localement).
+
+**** Modification de pg_hba.conf
+
+1. Éditez le fichier de configuration (le chemin peut varier selon la version, ici 15) :
+   #+begin_src bash
+   sudo nano /etc/postgresql/*/main/pg_hba.conf
+   #+end_src
+
+2. Modifiez les lignes suivantes pour permettre l'accès :
+   #+begin_src conf
+   # "local" is for Unix domain socket connections only
+   local   all             postgres                                trust
+
+   # IPv4 local connections:
+   host    all             all             127.0.0.1/32            md5
+   #+end_src
+
+**** Modification de postgresql.conf
+
+Pour autoriser les connexions sur toutes les interfaces (nécessaire pour le tunneling ou l'accès distant), il faut modifier l'adresse d'écoute.
+
+1. Éditer le fichier de configuration :
+   #+begin_src bash
+   sudo nano /etc/postgresql/*/main/postgresql.conf
+   #+end_src
+
+2. Chercher la ligne =listen_addresses= (souvent commentée) et la modifier pour :
+   #+begin_src conf
+   listen_addresses = '*'
+   #+end_src
+
+#+begin_quote
+*Important :* Après toute modification de configuration, redémarrez le service pour appliquer les changements :
+#+end_quote
+#+begin_src bash
+sudo systemctl restart postgresql
+#+end_src
+
+*** 2.3 Initialisation de la Base de Données
+
+Maintenant que nous avons l'accès, nous allons configurer l'utilisateur administrateur et créer la base pour Matrix.
+
+1. Se connecter en tant que postgres :
+   #+begin_src bash
+   sudo -i -u postgres
+   psql -U postgres
+   #+end_src
+
+2. DANS l'invite SQL (=postgres=#=), changer le mot de passe de l'admin pour le sécuriser :
+   #+begin_src sql
+   ALTER USER postgres WITH PASSWORD 'votre_mdp_secure';
+   #+end_src
+
+3. Quitter psql :
+   #+begin_src sql
+   \q
+   #+end_src
+
+*** 2.4 Création de l'utilisateur Matrix
+
+Nous créons maintenant un utilisateur dédié à l'application Synapse, nommé =matrix=.
+
+1. Création de l'utilisateur 'matrix' avec demande de mot de passe (-P) :
+   #+begin_src bash
+   createuser -P matrix
+   #+end_src
+
+2. Création de la BDD 'matrix' avec les options spécifiques (encodage et locale) :
+   #+begin_src bash
+   createdb -O matrix -E UTF8 --lc-collate=C --lc-ctype=C --template=template0 matrix
+   #+end_src
+
+-----
+
+** 3. Tests de fonctionnement
+
+Pour valider que tout fonctionne et que la base est accessible via TCP/IP (nécessaire pour certains services), nous allons nous connecter avec l'utilisateur =user= mais en ciblant la base =matrix=.
+
+1. Connexion à la base 'matrix' avec l'user 'matrix' sur l'hôte localhost (-h) pour forcer le TCP :
+   #+begin_src bash
+   psql -h localhost -U matrix -d matrix
+   #+end_src
+
+2. Une fois dans l'invite SQL (=matrix=>=), exécutez le scénario de test suivant :
+   #+begin_src sql
+   -- Création d'une table de test
+   CREATE TABLE test (
+       id SERIAL PRIMARY KEY,
+       contenu TEXT
+   );
+
+   -- Insertion d'une donnée
+   INSERT INTO test (contenu) VALUES ('Installation PostgreSQL OK !');
+
+   -- Lecture de la donnée
+   SELECT * FROM test;
+
+   -- Suppression de la table (nettoyage)
+   DROP TABLE test;
+
+   -- Quitter
+   \q
+   #+end_src

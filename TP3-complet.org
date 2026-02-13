@@ -1,0 +1,269 @@
+#+TITLE: Procédure SAÉ B - Semaine 3 : Installation et Configuration de Synapse
+#+AUTHOR: Axel DRELON, Lubin DEMORY, Sebastian NOVAK
+#+DATE: 2026
+#+OPTIONS: toc:t num:t
+
+* Rapport et Procédure SAE 3.03 - Semaine 3
+
+** Objectifs de la semaine
+
+- *Mettre en place un tunnel SSH* pour accéder aux services HTTP de la VM.
+- *Installer le serveur Synapse* (implémentation de référence Matrix).
+- *Configurer Synapse* pour utiliser PostgreSQL (au lieu de SQLite).
+- *Automatiser la maintenance* en cas de changement de machine physique.
+
+** Tableau des notions importantes à retenir
+
+| *Notion* | *Définition* |
+|-------------------|-----------------------------------------------------------------------------------------------------------|
+| *Serveur HTTP* | Logiciel (ex: Nginx) diffusant du contenu Web.                                                            |
+| *Tunnel SSH* | Méthode encapsulant un protocole réseau dans une connexion SSH chiffrée (Port Forwarding).                |
+| *Synapse* | Serveur de communication ("homeserver") implémentant le protocole Matrix.                                 |
+| *Reverse Proxy* | Serveur intermédiaire qui récupère des ressources pour un client (rôle que jouera Nginx plus tard).       |
+
+-----
+
+** 1. Accès aux services HTTP (Nginx & Tunnel SSH)
+
+Pour vérifier que notre VM peut servir du contenu Web, nous installons d'abord un serveur léger.
+
+*** 1.1 Installation de Nginx et test local
+
+1. Installation du serveur Web et de l'outil curl sur la VM :
+   #+begin_src bash
+   sudo apt install nginx curl
+   #+end_src
+
+2. Vérification que le service tourne :
+   #+begin_src bash
+   systemctl status nginx
+   #+end_src
+
+3. Test d'accès *depuis la VM* (localhost) :
+   #+begin_src bash
+   curl http://localhost
+   #+end_src
+   /Doit retourner le code HTML de la page "Welcome to nginx"./
+
+*** 1.2 Accès depuis la machine physique (Tunnel SSH)
+
+La VM est sur un réseau privé (10.42.x.x) non routé depuis la machine physique. Pour y accéder, on utilise l'option =-L= de SSH.
+
+1. Création du tunnel manuel (port 9090 physique -> port 80 VM) :
+   #+begin_src bash
+   ssh -L 9090:localhost:80 vm
+   #+end_src
+
+2. Test dans le navigateur de la machine physique :
+   Accéder à =http://localhost:9090=.
+
+3. *Automatisation dans .ssh/config* :
+   Pour ne pas retaper l'option à chaque fois, on ajoute =LocalForward= dans le fichier de config sur la machine physique.
+
+   #+begin_src conf
+   Host vm
+       ProxyJump virt
+       User user
+       Hostname 10.42.xx.1
+       LocalForward 9090 localhost:80
+       # On anticipe le port 8008 pour Synapse :
+       LocalForward 8008 localhost:8008
+   #+end_src
+
+-----
+
+** 2. Installation de Synapse
+
+*** 2.1 Installation du paquet (Debian)
+
+Nous suivons la documentation officielle pour ajouter le dépôt Matrix.
+
+1. Installation des pré-requis :
+   #+begin_src bash
+   sudo apt install -y lsb-release wget apt-transport-https
+   #+end_src
+
+2. Ajout de la clé et du dépôt :
+   #+begin_src bash
+   sudo wget -O /usr/share/keyrings/matrix-org-archive-keyring.gpg https://packages.matrix.org/debian/matrix-org-archive-keyring.gpg
+
+   echo "deb [signed-by=/usr/share/keyrings/matrix-org-archive-keyring.gpg] https://packages.matrix.org/debian/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/matrix-org.list
+   #+end_src
+
+3. Installation de Synapse :
+   #+begin_src bash
+   sudo apt update
+   sudo apt install matrix-synapse-py3
+   #+end_src
+
+#+begin_quote
+*Configuration critique lors de l'installation :*
+Lorsqu'on demande le nom du serveur ("Server Name"), entrer :
+=machine-physique.iutinfo.fr:8008=
+(Remplacer /machine-physique/ par le nom de votre poste, ex: =c104-05=).
+#+end_quote
+
+*** 2.2 Configuration réseau (homeserver.yaml)
+
+Le fichier de configuration principal est =/etc/matrix-synapse/homeserver.yaml=.
+
+1. Faire écouter Synapse sur toutes les interfaces (pas seulement localhost) pour qu'il soit accessible via le tunnel ou le réseau 10.42.
+   Modifier la section =bind_addresses= :
+   #+begin_src yaml
+   bind_addresses: ['::1', '127.0.0.1', '10.42.xx.1']
+   # Ou plus simplement ['0.0.0.0'] pour tout écouter.
+   #+end_src
+
+2. Désactiver la fédération publique (car réseau privé) :
+   #+begin_src yaml
+   trusted_key_servers: []
+   #+end_src
+
+*** 2.3 Connexion à la base PostgreSQL
+
+Par défaut, Synapse utilise SQLite. Nous devons le connecter à la base créée en Semaine 2.
+
+1. Vérifier le nom du serveur :
+   Avant toute chose, vérifiez que le =server_name= est correct dans la configuration actuelle :
+   #+begin_src bash
+   grep "server_name" homeserver.yaml
+   #+end_src
+   /Il doit correspondre à votre machine (ex: c104-05.iutinfo.fr:8008). Si ce n'est pas le cas, éditez le fichier./
+
+2. Créer une copie de la configuration pour la migration :
+   #+begin_src bash
+   cp homeserver.yaml homeserver-postgres.yaml
+   #+end_src
+
+2. Modifier =homeserver-postgres.yaml= pour configurer PostgreSQL :
+   #+begin_src bash
+   nano homeserver-postgres.yaml
+   #+end_src
+   
+   Remplacer la section =database= (initialement SQLite) par :
+   #+begin_src yaml
+   database:
+     name: psycopg2
+     args:
+       user: matrix
+       password: "matrix"
+       dbname: matrix
+       host: localhost 
+       cp_min: 5
+       cp_max: 10
+   #+end_src
+
+3. Exécuter la migration des données (SQLite -> PostgreSQL) :
+   
+   Se placer dans le dossier de données :
+   #+begin_src bash
+   cd /var/lib/matrix-synapse/
+   #+end_src
+
+   Faire un snapshot de la base SQLite actuelle pour sûreté :
+   #+begin_src bash
+   cp homeserver.db homeserver.db.snapshot
+   #+end_src
+
+   Lancer l'outil de portage de base de données :
+   #+begin_src bash
+   synapse_port_db --sqlite-database homeserver.db.snapshot --postgres-config /etc/matrix-synapse/homeserver-postgres.yaml
+   #+end_src
+
+4. Basculer sur la nouvelle configuration :
+   
+   Retourner dans le dossier de configuration :
+   #+begin_src bash
+   cd /etc/matrix-synapse/
+   #+end_src
+
+   Archiver l'ancienne config et activer la nouvelle :
+   #+begin_src bash
+   mv homeserver.yaml homeserver-old-sqlite.yaml
+   mv homeserver-postgres.yaml homeserver.yaml
+   #+end_src
+
+5. Redémarrer Synapse pour appliquer les changements :
+   #+begin_src bash
+   systemctl restart matrix-synapse
+   #+end_src
+
+-----
+
+** 3. Gestion des utilisateurs et Tests
+
+*** 3.1 Création d'utilisateurs (CLI)
+
+Il faut définir une clé secrète pour utiliser le script de création d'utilisateurs.
+
+1. Générer une clé aléatoire :
+   #+begin_src bash
+   cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 32 | head -n 1
+   #+end_src
+
+2. Ajouter cette clé dans =homeserver.yaml= :
+   #+begin_src yaml
+   registration_shared_secret: "votre_cle_generee"
+   #+end_src
+   *Redémarrer le service après modification.*
+
+3. Créer les utilisateurs :
+   #+begin_src bash
+   register_new_matrix_user -c /etc/matrix-synapse/homeserver.yaml http://localhost:8008
+   # Suivre les instructions : créer user1 (admin) et user2 (non-admin).
+   #+end_src
+
+*** 3.2 Connexion via Element Web
+
+1. Sur la machine physique, ouvrir le navigateur.
+2. Aller sur le client fourni : http://element.iutinfo.fr:8888/
+3. Cliquer sur "Modifier" le serveur d'accueil.
+4. Entrer l'adresse de votre homeserver : =http://localhost:8008= (Ceci passe par votre tunnel SSH).
+5. Se connecter avec les identifiants créés.
+
+*** 3.3 Activation de l'inscription libre
+
+Pour permettre aux gens de s'inscrire sans passer par la ligne de commande :
+
+1. Modifier =homeserver.yaml= :
+   #+begin_src yaml
+   enable_registration_without_verification: true
+   enable_registration: true
+   #+end_src
+2. Redémarrer le service.
+
+-----
+
+** 4. Automatisation : Script de changement de machine
+
+Si nous changeons de PC physique, l'URL =machine.iutinfo.fr:8008= change, ce qui casse Synapse. Cette procédure (destructive) automatise la réinitialisation.
+
+Créer le fichier =reset_synapse.sh= :
+
+#+begin_src bash
+#!/bin/bash
+# Usage: ./reset_synapse.sh nouveau-nom-machine
+
+NEW_HOST="$1.iutinfo.fr:8008"
+
+# 1. Arrêter Synapse
+systemctl stop matrix-synapse
+
+# 2. Changer le nom du serveur
+echo "server_name: \"$NEW_HOST\"" > /etc/matrix-synapse/conf.d/server_name.yaml
+
+# 3. Reset de la BDD (Destructif !)
+su - postgres -c "psql -c \"DROP DATABASE matrix;\""
+su - postgres -c "psql -c \"CREATE DATABASE matrix OWNER matrix ENCODING 'UTF8' LC_COLLATE='C' LC_CTYPE='C';\""
+
+# 4. Redémarrage
+systemctl start matrix-synapse
+
+# 5. Recréation des utilisateurs (exemple)
+# register_new_matrix_user ... (à adapter selon besoins)
+#+end_src
+
+Rendre exécutable :
+#+begin_src bash
+chmod +x reset_synapse.sh
+#+end_src

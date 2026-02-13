@@ -1,0 +1,230 @@
+#+TITLE: Procédure SAÉ B - Semaine 4 : Element Web et Reverse Proxy
+#+AUTHOR: Axel DRELON, Lubin DEMORY, Sebastian NOVAK
+#+DATE: 2026
+#+OPTIONS: toc:t num:t
+
+* Rapport et Procédure SAE 3.03 - Semaine 4
+
+** Objectifs de la semaine
+
+- *Déployer un client web* (Element) pour accéder à Matrix.
+- *Mettre en place une architecture multi-VM* (ajout d'une machine `rproxy`).
+- *Configurer un Reverse Proxy* pour protéger et rediriger le trafic vers Synapse.
+
+** Tableau des notions importantes à retenir
+
+| *Notion* | *Définition* |
+|---|---|
+| *Reverse Proxy* | Serveur intermédiaire qui reçoit les requêtes des clients et les transmet aux serveurs internes (Synapse). Améliore la sécurité et la charge. |
+| *Client lourd vs Web* | Element Web est une application "front-end" statique (HTML/JS/CSS) exécutée par le navigateur, servie par un serveur Web. |
+| *Proxy_pass* | Directive Nginx permettant de transférer une requête HTTP vers un autre serveur (backend). |
+
+-----
+
+** 1. Déploiement d'Element Web
+
+Element Web est le client officiel. C'est une application statique qui nécessite un serveur web pour être téléchargée par le navigateur.
+
+*** 1.1 Choix du serveur Web
+
+Nous avons le choix entre plusieurs solutions (Apache, Nginx, Caddy, etc.).
+
+| Serveur | Avantages | Inconvénients |
+|---|---|---|
+| *Nginx* | Très léger, performant pour les fichiers statiques, configuration moderne. Déjà utilisé en Semaine 3. | Moins modulaire qu'Apache (pas de .htaccess). |
+| *Apache* | Standard historique, très flexible. | Plus lourd en mémoire, configuration verbeuse. |
+
+*Décision :* Nous choisissons **Nginx**.
+*Justification :* Sa légèreté est idéale pour nos VMs limitées en ressources, et sa performance pour servir des fichiers statiques (comme Element) est supérieure. De plus, nous l'utiliserons aussi comme Reverse Proxy, ce qui uniformise nos outils.
+
+*** 1.2 Installation d'Element sur la VM Matrix
+
+Sur la machine virtuelle =matrix= (10.42.xx.1) :
+
+1. Installer Nginx (si pas déjà fait) et wget :
+   #+begin_src bash
+   sudo apt install nginx wget tar
+   #+end_src
+
+2. Télécharger la dernière version d'Element Web :
+   #+begin_src bash
+   wget https://github.com/element-hq/element-web/releases/download/v1.12.7/element-v1.12.7.tar.gz
+   # (Vérifier la dernière version sur GitHub si le lien est mort)
+   #+end_src
+
+3. Extraire et déplacer dans le dossier Web :
+   #+begin_src bash
+   tar -xzvf element-v1.12.7.tar.gz
+   sudo mv element-v1.12.7 /var/www/element
+   #+end_src
+
+*** 1.3 Configuration de Nginx pour Element (Port 8080)
+
+Le sujet demande de servir Element sur le port 8080.
+
+1. Créer le fichier de configuration :
+   #+begin_src bash
+   sudo nano /etc/nginx/sites-available/element
+   #+end_src
+
+2. Y coller la configuration suivante :
+   #+begin_src nginx
+   server {
+       listen 8080;
+       server_name localhost;
+
+       root /var/www/element;
+       index index.html;
+
+       location / {
+           try_files $uri $uri/ =404;
+       }
+   }
+   #+end_src
+
+3. Activer le site et redémarrer Nginx :
+   #+begin_src bash
+   sudo ln -s /etc/nginx/sites-available/element /etc/nginx/sites-enabled/
+   sudo systemctl restart nginx
+   #+end_src
+
+*** 1.4 Configuration d'Element
+
+Pour qu'Element sache à quel serveur se connecter par défaut :
+
+1. Copier le fichier de config exemple :
+   #+begin_src bash
+   cp /var/www/element/config.sample.json /var/www/element/config.json
+   #+end_src
+
+2. Modifier =base_url= dans =/var/www/element/config.json= pour pointer vers votre Synapse :
+   #+begin_src json
+   "m.homeserver": {
+       "base_url": "http://localhost:8008",
+       "server_name": "matrix"
+   }
+   #+end_src
+
+*** 1.5 Mise à jour du Tunnel SSH
+
+Sur la *machine physique*, modifier =~/.ssh/config= pour accéder à Element :
+
+#+begin_src conf
+Host vm
+    # ... configurations précédentes ...
+    LocalForward 8080 localhost:8080  # Pour Element Web
+#+end_src
+
+*Test :* Ouvrir =http://localhost:8080= sur la machine physique. Element doit se charger.
+
+-----
+
+** 2. Mise en place du Reverse Proxy
+
+
+*** 2.1 Choix du logiciel Reverse Proxy
+
+Le sujet demande de comparer 3 solutions.
+
+1. *Nginx :* Serveur Web et Proxy inverse. Robuste, standard industriel, cache efficace.
+2. *HAProxy :* Proxy TCP/HTTP pur. Très haute performance, mais ne fait pas serveur web.
+3. *Traefik :* Moderne, orienté conteneurs (Docker/Kubernetes). Configuration dynamique mais complexe pour une VM simple.
+
+*Décision :* **Nginx**.
+*Justification :* Polyvalent (fait aussi serveur web), nous maitrisons déjà sa syntaxe, et il gère très bien le proxying HTTP vers Synapse (Python).
+
+*** 2.2 Création de la VM 'rproxy'
+
+Nous devons créer une nouvelle machine.
+
+1. Sur le serveur de virtualisation (=dattier=) :
+   #+begin_src bash
+   vmiut creer rproxy
+   vmiut demarrer rproxy
+   #+end_src
+
+2. Configuration réseau de la VM =rproxy= :
+   - Se connecter via console : =vmiut console rproxy= (nécessite ssh -X sur dattier).
+   - Login root/root.
+   - Modifier =/etc/network/interfaces= :
+     #+begin_src conf
+     auto enp0s3
+     iface enp0s3 inet static
+         address 10.42.xx.2/16   <-- Attention au .2
+         gateway 10.42.0.1
+     #+end_src
+   - Modifier =/etc/resolv.conf= (nameserver 10.42.0.1).
+   - Redémarrer réseau : =ifdown enp0s3 && ifup enp0s3=.
+   - Installer les outils : =apt update && apt install nginx sudo=.
+
+*** 2.3 Configuration du Reverse Proxy
+
+Le but est que =rproxy= (port 80) reçoive les requêtes et les passe à =matrix= (port 8008).
+
+Sur la VM =rproxy= :
+
+1. Créer la config Nginx :
+   #+begin_src bash
+   sudo nano /etc/nginx/sites-available/reverse-proxy
+   #+end_src
+
+2. Contenu :
+   #+begin_src nginx
+   server {
+       listen 80;
+       server_name _;
+
+       location / {
+           # Redirection vers la VM Matrix sur le port de Synapse
+           proxy_pass http://10.42.xx.1:8008;
+
+           # En-têtes nécessaires pour que Synapse ait les bonnes infos
+           proxy_set_header X-Forwarded-For $remote_addr;
+           proxy_set_header X-Forwarded-Proto $scheme;
+           proxy_set_header Host $host;
+
+           # Augmenter la taille max des fichiers (pour l'upload media)
+           client_max_body_size 50M;
+       }
+   }
+   #+end_src
+
+3. Activer et relancer :
+   #+begin_src bash
+   sudo rm /etc/nginx/sites-enabled/default
+   sudo ln -s /etc/nginx/sites-available/reverse-proxy /etc/nginx/sites-enabled/
+   sudo systemctl restart nginx
+   #+end_src
+
+-----
+
+** 3. Finalisation des accès SSH
+
+Nous ne devons plus accéder directement à la VM Matrix pour l'application, mais passer par le Reverse Proxy.
+
+Sur la *machine physique*, modifier =~/.ssh/config= :
+
+#+begin_src conf
+# Configuration pour la VM Matrix (Administration seulement)
+Host vm-matrix
+    ProxyJump virt
+    User user
+    Hostname 10.42.xx.1
+    # On garde le 8080 pour Element Web (si hébergé sur matrix)
+    LocalForward 8080 localhost:8080
+
+# Configuration pour le Reverse Proxy (Point d'entrée principal)
+Host vm-rproxy
+    ProxyJump virt
+    User user
+    Hostname 10.42.xx.2
+    # On redirige le port 9090 local vers le port 80 du Reverse Proxy
+    LocalForward 9090 localhost:80
+#+end_src
+
+** Tests finaux
+
+1. Se connecter au RProxy : =ssh vm-rproxy=
+2. Ouvrir le navigateur physique sur =http://localhost:9090=.
+3. Vous devriez voir la page d'accueil de Synapse ("It works! Synapse is running...").
+4. Dans Element Web (=http://localhost:8080=), changez le homeserver pour =http://localhost:9090= (le reverse proxy).

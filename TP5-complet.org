@@ -1,0 +1,306 @@
+#+TITLE: Procédure SAÉ B - Semaine 5 : Migration vers l'Architecture Finale
+#+AUTHOR: Axel DRELON, Lubin DEMORY, Sebastian NOVAK
+#+DATE: 2026
+#+OPTIONS: toc:t num:t
+
+* Rapport et Procédure SAE 3.03 - Semaine 5
+
+** Objectifs de la semaine
+
+- *Migrer vers une architecture micro-services distribuée* (séparation des services sur différentes VMs).
+- *Isoler la Base de Données*.
+- *Réinstaller proprement Synapse* sur une machine dédiée.
+- *Déployer un serveur Web dédié pour le client Element*.
+- *Configurer le Reverse Proxy* pour router le trafic vers Synapse ou Element en fonction du nom de domaine.
+
+** Tableau des notions importantes à retenir
+
+| *Notion* | *Définition* |
+|---|---|
+| *Architecture Distribuée* | Découpage des services (BDD, App, Front) sur des machines distinctes pour la résilience et la sécurité. |
+| *Single Point of Failure* | Point unique de défaillance. Si tous les services sont sur une seule VM, une panne bloque tout. |
+| *Virtual Hosting* | Capacité d'un serveur Web (Nginx) à servir différents contenus sur le même port en fonction du nom de domaine demandé (Host Header). |
+
+-----
+
+** 1. Préparation de l'environnement (Nouvelles VMs)
+
+L'architecture finale demande 4 machines distinctes avec le plan d'adressage suivant :
+
+| Rôle | Nom VM | IP (Plan) | Description |
+|---|---|---|---|
+| **App** | =matrix= | =10.42.xx.1= | Serveur Applicatif (Synapse). |
+| **Proxy** | =rproxy= | =10.42.xx.2= | Serveur Frontal (Nginx Reverse Proxy). |
+| **Data** | =db= | =10.42.xx.3= | Serveur de Base de Données (PostgreSQL). |
+| **Web** | =element= | =10.42.xx.4= | Serveur Web pour le client Element. |
+
+*** 1.1 Gestion des VMs
+
+Pour chaque VM, nous utilisons la commande =vmiut= sur le serveur de virtualisation (=dattier=).
+
+1. *VM Base de Données (.3) :*
+   Nous conservons la VM actuelle (qui contient déjà la BDD) mais nous modifions son IP.
+   - Éditer la configuration réseau :
+     #+begin_src bash
+     nano /etc/network/interfaces
+     #+end_src
+     Changer l'adresse en =10.42.xx.3=.
+   - Changer le nom d'hôte :
+     #+begin_src bash
+     hostnamectl set-hostname db
+     nano /etc/hosts # (Mettre à jour 127.0.1.1 db)
+     #+end_src
+   - Redémarrer : `reboot`.
+
+2. *VM Matrix (.1) :*
+   Machine applicative Synapse.
+   #+begin_src bash
+   vmiut creer matrix
+   vmiut demarrer matrix
+   #+end_src
+   - Configurer IP =10.42.xx.1= dans `/etc/network/interfaces` et hostname `matrix`.
+
+3. *VM Reverse Proxy (.2) :*
+   Machine frontale existante.
+   - Configurer IP =10.42.xx.2= dans `/etc/network/interfaces` et hostname `rproxy`.
+
+4. *VM Element (.4) :*
+   Machine dédiée au client web.
+   #+begin_src bash
+   vmiut creer element
+   vmiut demarrer element
+   #+end_src
+   - Configurer IP =10.42.xx.4= dans `/etc/network/interfaces` et hostname `element`.
+
+*** 1.2 Configuration de base (Sur TOUTES les VMs)
+
+Pour chaque machine, il faut appliquer la configuration système de base :
+
+1. *Déployer les clés SSH* (depuis Dattier) :
+   #+begin_src bash
+   ssh-copy-id user@10.42.xx.Y
+   #+end_src
+
+2. *Installer Sudo* (si nouvelle VM) :
+   #+begin_src bash
+   apt update && apt install sudo
+   /sbin/usermod -aG sudo user
+   #+end_src
+
+3. *Configurer la résolution DNS locale* (=/etc/hosts=).
+   Ajoutez ceci à */etc/hosts* sur **toutes** les VMs :
+   #+begin_src conf
+   10.42.xx.1   matrix
+   10.42.xx.2   rproxy
+   10.42.xx.3   db
+   10.42.xx.4   element
+   #+end_src
+
+-----
+
+** 2. Configuration du Serveur de Données (VM 'db')
+
+Sur la machine =db= (10.42.xx.3).
+
+*** 2.1 Écoute réseau
+
+1. Modifier =postgresql.conf= :
+   #+begin_src bash
+   sudo nano /etc/postgresql/15/main/postgresql.conf
+   #+end_src
+   Assurez-vous d'avoir :
+   #+begin_src conf
+   listen_addresses = '*'
+   #+end_src
+
+2. Modifier =pg_hba.conf= pour autoriser la VM Matrix (.1) :
+   #+begin_src bash
+   sudo nano /etc/postgresql/15/main/pg_hba.conf
+   #+end_src
+   Ajouter la ligne pour l'IP de la VM =matrix= :
+   #+begin_src conf
+   # TYPE  DATABASE        USER            ADDRESS                 METHOD
+   host    matrix          matrix          10.42.xx.1/32           md5
+   #+end_src
+
+3. Redémarrer PostgreSQL :
+   #+begin_src bash
+   sudo systemctl restart postgresql
+   #+end_src
+
+-----
+
+** 3. Installation du Serveur Matrix (VM 'matrix')
+
+Sur la machine =matrix= (10.42.xx.1).
+
+*** 3.1 Installation de Synapse
+
+1. Installer les pré-requis :
+   #+begin_src bash
+   sudo apt install -y lsb-release wget apt-transport-https
+   #+end_src
+
+2. Ajouter le dépôt et la clé :
+   #+begin_src bash
+   sudo wget -O /usr/share/keyrings/matrix-org-archive-keyring.gpg https://packages.matrix.org/debian/matrix-org-archive-keyring.gpg
+   echo "deb [signed-by=/usr/share/keyrings/matrix-org-archive-keyring.gpg] https://packages.matrix.org/debian/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/matrix-org.list
+   #+end_src
+
+3. Installer Synapse :
+   #+begin_src bash
+   sudo apt update
+   sudo apt install matrix-synapse-py3
+   #+end_src
+   > **Important :** Server Name = =matrix.<nom_machine_physique>.iutinfo.fr:9090=
+
+*** 3.2 Connexion à la BDD Distante
+
+Modifier =/etc/matrix-synapse/homeserver.yaml= :
+#+begin_src bash
+sudo nano /etc/matrix-synapse/homeserver.yaml
+#+end_src
+
+1. Section Database :
+   #+begin_src yaml
+   database:
+     name: psycopg2
+     args:
+       user: matrix
+       password: "votre_mdp_db"
+       dbname: matrix
+       host: db
+       cp_min: 5
+       cp_max: 10
+   #+end_src
+
+2. Désactiver SQLite et redémarrer :
+   #+begin_src bash
+   sudo systemctl restart matrix-synapse
+   #+end_src
+
+-----
+
+** 4. Installation du Client Element (VM 'element')
+
+Sur la machine =element= (10.42.xx.4).
+
+*** 4.1 Installation web
+
+1. Installer Nginx et wget :
+   #+begin_src bash
+   sudo apt install nginx wget tar
+   #+end_src
+
+2. Télécharger Element (exemple version v1.11.86, vérifier la dernière) :
+   #+begin_src bash
+   wget https://github.com/element-hq/element-web/releases/download/v1.11.86/element-v1.11.86.tar.gz
+   tar -xzvf element-v1.11.86.tar.gz
+   sudo mv element-v1.11.86 /var/www/element
+   #+end_src
+
+*** 4.2 Configuration
+
+1. Copier et éditer la config :
+   #+begin_src bash
+   cp /var/www/element/config.sample.json /var/www/element/config.json
+   nano /var/www/element/config.json
+   #+end_src
+
+2. Configurer le homeserver :
+   #+begin_src json
+   "m.homeserver": {
+       "base_url": "http://matrix.<nom_machine_physique>.iutinfo.fr:9090",
+       "server_name": "matrix.<nom_machine_physique>.iutinfo.fr:9090"
+   }
+   #+end_src
+
+*** 4.3 Serveur Web Local
+
+1. Créer la config Nginx :
+   #+begin_src bash
+   sudo nano /etc/nginx/sites-available/element
+   #+end_src
+
+   #+begin_src nginx
+   server {
+       listen 80;
+       root /var/www/element;
+       index index.html;
+       location / {
+           try_files $uri $uri/ =404;
+       }
+   }
+   #+end_src
+
+2. Activer et redémarrer :
+   #+begin_src bash
+   sudo ln -s /etc/nginx/sites-available/element /etc/nginx/sites-enabled/
+   sudo rm /etc/nginx/sites-enabled/default
+   sudo systemctl restart nginx
+   #+end_src
+
+-----
+
+** 5. Configuration du Reverse Proxy (VM 'rproxy')
+
+Sur la machine =rproxy= (10.42.xx.2).
+
+*** 5.1 Configuration Nginx (Virtual Hosts)
+
+1. Créer la configuration :
+   #+begin_src bash
+   sudo nano /etc/nginx/sites-available/distribue
+   #+end_src
+
+2. Contenu :
+   #+begin_src nginx
+   # --- Bloc pour Synapse (Vers VM Matrix - 10.42.xx.1) ---
+   server {
+       listen 80;
+       server_name matrix.<nom_machine_physique>.iutinfo.fr;
+       location / { proxy_pass http://synapse:8008; }
+   }
+
+   # --- Bloc pour Element Web (Vers VM Element - 10.42.xx.4) ---
+   server {
+       listen 80;
+       server_name element.<nom_machine_physique>.iutinfo.fr;
+       location / { proxy_pass http://element:80; }
+   }
+   #+end_src
+
+3. Activer et redémarrer :
+   #+begin_src bash
+   sudo ln -s /etc/nginx/sites-available/distribue /etc/nginx/sites-enabled/
+   # (Supprimer l'ancienne config du TP4 si nécessaire)
+   # sudo rm /etc/nginx/sites-enabled/reverse-proxy
+   sudo systemctl restart nginx
+   #+end_src
+
+-----
+
+** 6. Accès et Vérification
+
+*** 6.1 Tunnel SSH final
+
+Sur la machine physique :
+#+begin_src conf
+Host vm-rproxy
+    ProxyJump virt
+    User user
+    Hostname 10.42.xx.2
+    LocalForward 9090 localhost:80
+#+end_src
+
+*** 6.2 Modification du hosts physique
+
+Sur la machine physique, ajouter dans `/etc/hosts` :
+#+begin_src conf
+127.0.0.1   matrix.<nom_machine_physique>.iutinfo.fr
+127.0.0.1   element.<nom_machine_physique>.iutinfo.fr
+#+end_src
+
+*** 6.3 Test
+
+Accédez via votre navigateur sur le port 9090.
